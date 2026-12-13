@@ -10,7 +10,9 @@ import '../settings.dart';
 
 /// What the dialog hands back to the editor.
 class PriceDialogResult {
-  final int pricePhp;
+  final int? pricePhp;
+  final bool sold;
+  final PriceUnit unit;
   final int qty;
   final String cardName;
   final String code;
@@ -24,6 +26,8 @@ class PriceDialogResult {
     required this.code,
     required this.rarity,
     this.source,
+    this.sold = false,
+    this.unit = PriceUnit.pc,
   });
 }
 
@@ -76,6 +80,39 @@ class _PriceDialogState extends State<PriceDialog> {
   String _code = '';
   String _rarity = '';
   bool _loading = false;
+  bool _sold = false;
+  late PriceUnit _unit = widget.initial?.unit ?? widget.settings.defaultUnit;
+
+  int get _qtyValue {
+    final q = int.tryParse(_qty.text.trim()) ?? 1;
+    return q < 1 ? 1 : q;
+  }
+
+  /// Switch unit and convert the price: ₱518/pc × 4 <-> ₱2,072/set.
+  void _setUnit(PriceUnit u) {
+    if (u == _unit) return;
+    final price = int.tryParse(_price.text.replaceAll(',', '').trim());
+    setState(() {
+      if (price != null) {
+        _price.text = convertUnitPrice(price, _unit, u, _qtyValue).toString();
+      }
+      _unit = u;
+    });
+  }
+
+  /// Per-set prices follow the quantity while the price is still the
+  /// automatic one for the picked card.
+  void _onQtyChanged(int oldQty) {
+    final src = _selected;
+    if (_unit != PriceUnit.set || src == null) return;
+    final price = int.tryParse(_price.text.replaceAll(',', '').trim());
+    if (price == priceForUnit(src, PriceUnit.set, oldQty, widget.settings)) {
+      _price.text =
+          priceForUnit(src, PriceUnit.set, _qtyValue, widget.settings).toString();
+    }
+  }
+
+  int _lastQty = 1;
   String? _error;
 
   @override
@@ -85,7 +122,9 @@ class _PriceDialogState extends State<PriceDialog> {
     _game = t?.source?.game ?? widget.settings.lastGame;
     if (t != null) {
       _price.text = t.pricePhp?.toString() ?? '';
+      _sold = t.sold;
       _qty.text = t.qty.toString();
+      _lastQty = t.qty;
       _name.text = t.cardName;
       _code = t.code;
       _rarity = t.rarity;
@@ -150,7 +189,8 @@ class _PriceDialogState extends State<PriceDialog> {
   void _pick(PriceResult r) {
     setState(() {
       _selected = r;
-      _price.text = computePhp(r, widget.settings).toString();
+      _price.text =
+          priceForUnit(r, _unit, _qtyValue, widget.settings).toString();
       _name.text = r.name;
       _code = r.code;
       _rarity = [r.rarity, r.variant].where((s) => s.isNotEmpty).join(' ');
@@ -159,7 +199,8 @@ class _PriceDialogState extends State<PriceDialog> {
 
   void _save() {
     final price = int.tryParse(_price.text.replaceAll(',', '').trim());
-    if (price == null) {
+    // A sold card doesn't need a price (it's left out of the total).
+    if (price == null && !_sold) {
       setState(() => _error = 'Enter a price, or search and pick a card.');
       return;
     }
@@ -167,8 +208,9 @@ class _PriceDialogState extends State<PriceDialog> {
     // Keep the source only if the price still matches it, so a hand-edited
     // price isn't overwritten by "Recalculate".
     final src = _selected;
-    final keepSource =
-        src != null && computePhp(src, widget.settings) == price;
+    final keepSource = src != null &&
+        price != null &&
+        priceForUnit(src, _unit, qty < 1 ? 1 : qty, widget.settings) == price;
     widget.settings.lastGame = _game;
     widget.settings.save();
     Navigator.of(context).pop(PriceDialogResult(
@@ -178,6 +220,8 @@ class _PriceDialogState extends State<PriceDialog> {
       code: _code,
       rarity: _rarity,
       source: keepSource ? src : null,
+      sold: _sold,
+      unit: _unit,
     ));
   }
 
@@ -189,7 +233,7 @@ class _PriceDialogState extends State<PriceDialog> {
       title: Text(widget.initial == null ? 'Add price' : 'Edit price'),
       content: SizedBox(
         width: 560,
-        height: 520,
+        height: 570,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -233,8 +277,8 @@ class _PriceDialogState extends State<PriceDialog> {
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
-                  'The first Riftbound search downloads the catalog (a few seconds). '
-                  'After that it is cached for 12 hours.',
+                  'The first Riftbound search of the day downloads the catalog '
+                  '(about 10 seconds). After that, searches use the saved copy.',
                   style: theme.textTheme.bodySmall,
                 ),
               ),
@@ -265,7 +309,7 @@ class _PriceDialogState extends State<PriceDialog> {
                         separatorBuilder: (_, __) => const Divider(height: 1),
                         itemBuilder: (_, i) {
                           final r = _results[i];
-                          final php = computePhp(r, s);
+                          final php = priceForUnit(r, _unit, _qtyValue, s);
                           final sub = [
                             r.code,
                             r.rarity,
@@ -277,7 +321,7 @@ class _PriceDialogState extends State<PriceDialog> {
                             title: Text(r.name.isEmpty ? r.code : r.name),
                             subtitle: Text(sub),
                             trailing: Text(
-                              '${formatSource(r)}  →  ${s.currencySymbol}${formatThousands(php)}',
+                              '${formatSource(r)}  →  ${s.currencySymbol}${formatThousands(php)}${unitLabel(_unit, s)}',
                               style: const TextStyle(
                                   fontWeight: FontWeight.w600),
                             ),
@@ -309,7 +353,8 @@ class _PriceDialogState extends State<PriceDialog> {
                     FilteringTextInputFormatter.allow(RegExp(r'[\d,]'))
                   ],
                   decoration: InputDecoration(
-                    labelText: 'Price',
+                    labelText:
+                        _unit == PriceUnit.set ? 'Price for the set' : 'Price each',
                     prefixText: s.currencySymbol,
                     border: const OutlineInputBorder(),
                     isDense: true,
@@ -323,6 +368,11 @@ class _PriceDialogState extends State<PriceDialog> {
                 child: TextField(
                   controller: _qty,
                   inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  onChanged: (_) {
+                    final old = _lastQty;
+                    _lastQty = _qtyValue;
+                    setState(() => _onQtyChanged(old));
+                  },
                   decoration: const InputDecoration(
                     labelText: 'Qty',
                     border: OutlineInputBorder(),
@@ -332,10 +382,39 @@ class _PriceDialogState extends State<PriceDialog> {
                 ),
               ),
             ]),
+            const SizedBox(height: 10),
+            Row(children: [
+              const Text('Price is'),
+              const SizedBox(width: 12),
+              SegmentedButton<PriceUnit>(
+                segments: [
+                  ButtonSegment(
+                      value: PriceUnit.pc,
+                      label: Text('Per pc (${s.perPcLabel.trim()})')),
+                  ButtonSegment(
+                      value: PriceUnit.set,
+                      label: Text('Per set (${s.perSetLabel.trim()})')),
+                ],
+                selected: {_unit},
+                onSelectionChanged: (v) => _setUnit(v.first),
+              ),
+            ]),
           ],
         ),
       ),
       actions: [
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: FilterChip(
+            avatar: Icon(_sold ? Icons.check : Icons.sell_outlined, size: 18),
+            showCheckmark: false,
+            label: Text('Sold (${s.soldLabel.trim().isEmpty ? 'SOLD' : s.soldLabel.trim()})'),
+            selected: _sold,
+            tooltip: 'Already sold: the tag shows the sold label and the card '
+                'is left out of the total',
+            onSelected: (v) => setState(() => _sold = v),
+          ),
+        ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),

@@ -36,6 +36,21 @@ class YuyuteiService {
   /// [query] can be a card code ("EB05-061"), a set code ("EB05"),
   /// or a set code plus a name ("EB05 ナミ").
   Future<List<PriceResult>> lookup(Game game, String query) async {
+    // "DON" or "DON ドンドットット": the DON!! card page.
+    // Not "ドンキホーテ…": only DON, DON!! or ドン!! followed by a space/end.
+    final don = RegExp(r'^\s*(?:don(?:!!|！！)?|ドン(?:!!|！！))(?:\s+(.*))?$',
+            caseSensitive: false)
+        .firstMatch(query);
+    if (don != null && game == Game.onePiece) {
+      final cards = await fetchSet(game, 'DON');
+      final name = (don.group(1) ?? '').trim();
+      if (name.isEmpty) return cards;
+      final scored = [
+        for (final c in cards)
+          if (nameScore(c.name, name) >= 0.5) (c, nameScore(c.name, name)),
+      ]..sort((a, b) => b.$2.compareTo(a.$2));
+      return scored.map((e) => e.$1).toList();
+    }
     final setAndName =
         RegExp(r'^\s*([A-Za-z]{1,4}\d{2})-?\s+(.+)$').firstMatch(query);
     if (setAndName != null &&
@@ -68,9 +83,57 @@ class YuyuteiService {
     if (_setCodeRe.hasMatch(q)) {
       return fetchSet(game, q);
     }
-    throw FormatException(
-        'Type a card code like ${game == Game.digimon ? 'BT23-075' : 'EB05-061'} '
-        'or a set code like ${game == Game.digimon ? 'BT23' : 'EB05'}.');
+    // Anything else: a name search, e.g. "ルフィ" or "ルフィ 8パック".
+    final hits = await searchWords(game, query);
+    if (hits.isEmpty) {
+      throw FormatException('No cards found for "$query". Try a card code '
+          '(${game == Game.digimon ? 'BT23-075' : 'EB05-061 or P-055'}), a set '
+          '(${game == Game.digimon ? 'BT23' : 'EB05'}), or a shorter name.');
+    }
+    return hits;
+  }
+
+  /// Name search: Yuyu-tei is searched for the first word, then only
+  /// listings whose name, rarity or code contain every word are kept
+  /// (e.g. "ルフィ 8パック", "ルフィ P-L"). Most specific matches first.
+  Future<List<PriceResult>> searchWords(Game game, String query) async {
+    final words = query
+        .trim()
+        .split(RegExp(r'[\s　]+'))
+        .where((w) => w.isNotEmpty)
+        .toList();
+    if (words.isEmpty) return const [];
+    final results = await searchWord(game, words.first);
+    String norm(String s) => String.fromCharCodes(s.runes.map(
+            (r) => (r >= 0xFF01 && r <= 0xFF5E) ? r - 0xFEE0 : r))
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\s・･]'), '');
+    final want = words.map(norm).toList();
+    final seen = <String>{};
+    final kept = [
+      for (final c in results)
+        if (want.every(norm('${c.name} ${c.rarity} ${c.code}').contains) &&
+            seen.add('${c.code}|${c.rarity}|${c.name}|${c.sourcePrice}'))
+          c,
+    ];
+    // Shorter names first: the plain card before its many promo versions.
+    kept.sort((a, b) => a.name.length.compareTo(b.name.length));
+    return kept;
+  }
+
+  /// Yuyu-tei's search for one word (a name or part of one). Returns every
+  /// listing on the results page.
+  Future<List<PriceResult>> searchWord(Game game, String word) async {
+    final slug = game.yuyuteiSlug;
+    if (slug == null || word.trim().isEmpty) return const [];
+    final url = 'https://yuyu-tei.jp/sell/$slug/s/search'
+        '?search_word=${Uri.encodeQueryComponent(word.trim())}';
+    try {
+      return await _fetchPage(game, url,
+          'search_${word.trim().replaceAll(RegExp(r'[^\w\-]'), '_')}');
+    } catch (_) {
+      return const [];
+    }
   }
 
   Future<List<PriceResult>> fetchSet(Game game, String setCode) async {
@@ -152,8 +215,13 @@ List<PriceResult> parseYuyuteiHtml(String htmlText, String sourceUrl,
   final body = doc.body;
   if (body == null) return [];
 
-  bool isCodeLeaf(Element e) =>
-      e.children.isEmpty && _codeTextRe.hasMatch(e.text.trim());
+  // DON!! cards have no number: their code box shows just "-". Only a
+  // <span> counts, because every box also has a "-" quantity button (<a>).
+  bool isCodeLeaf(Element e) {
+    if (e.children.isNotEmpty) return false;
+    final t = e.text.trim();
+    return _codeTextRe.hasMatch(t) || (t == '-' && e.localName == 'span');
+  }
 
   // 1. Find card boxes.
   final boxes = <Element, String>{}; // box -> code
@@ -166,7 +234,8 @@ List<PriceResult> parseYuyuteiHtml(String htmlText, String sourceUrl,
     if (box == null || boxes.containsKey(box)) continue;
     final codesInBox = box.querySelectorAll('*').where(isCodeLeaf).length;
     if (codesInBox != 1) continue; // climbed past a single card
-    boxes[box] = el.text.trim();
+    final t = el.text.trim();
+    boxes[box] = t == '-' ? '' : t; // '' = no card number (DON!!)
   }
 
   // 2. Walk the document in order so each box gets its section's rarity.

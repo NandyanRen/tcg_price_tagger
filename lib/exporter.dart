@@ -29,7 +29,7 @@ Future<Uint8List> renderExport(
       Offset(t.pos.dx * w, t.pos.dy * h),
       tagText(t, s),
       fontSize,
-      background: Color(s.tagColor),
+      background: Color(tagColorFor(t, s)),
       textColor: Color(s.tagTextColor),
     );
   }

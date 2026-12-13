@@ -8,6 +8,7 @@ import 'package:image/image.dart' as img;
 
 import '../debug_log.dart';
 import '../models.dart';
+import 'api_cost.dart';
 
 /// One pile of identical cards found in the photo.
 class DetectedPile {
@@ -18,6 +19,9 @@ class DetectedPile {
   /// SP: special reprint, marked by an "SP" box before the card number
   /// (the design differs per set).
   final bool sp;
+
+  /// A DON!! card (no card number).
+  final bool don;
   final int qty;
 
   /// Center of the top card, normalized to the photo (0..1).
@@ -31,6 +35,7 @@ class DetectedPile {
     required this.name,
     required this.parallel,
     this.sp = false,
+    this.don = false,
     required this.qty,
     required this.x,
     required this.y,
@@ -62,6 +67,9 @@ class CardRecognizer {
 
   final http.Client _client;
 
+  /// Tokens used by requests since the last [ApiUsage.clear].
+  final usage = ApiUsage();
+
   static const _schema = {
     'type': 'object',
     'properties': {
@@ -78,6 +86,7 @@ class CardRecognizer {
             'name': {'type': 'string'},
             'parallel': {'type': 'boolean'},
             'sp': {'type': 'boolean'},
+            'don': {'type': 'boolean'},
             'qty': {'type': 'integer'},
             'x': {'type': 'number'},
             'y': {'type': 'number'},
@@ -96,10 +105,11 @@ This is a ${w}x$h photo of trading cards laid out for sale. Copies of the same c
 
 Report one entry per pile (a single loose card counts as a pile of 1). Include every card in the photo: characters, Tamers/leaders, events/Options, and cards fanned out at the edges or set apart in a small stack.
 
-- code: the full card number printed on the card (e.g. BT23-075, EX10-012, EB05-061), usually in small print near the bottom right. Read all three digits carefully. If it is unreadable, give your best identification; if you really can't tell, use "".
+- code: the full card number printed on the card (e.g. BT23-075, EX10-012, EB05-061; promo cards use numbers like P-055), usually in small print near the bottom right. Read all three digits carefully. If it is unreadable, give your best identification; if you really can't tell, use "".
 - name: the card name exactly as printed (Japanese if the card is Japanese).
 - parallel: true for parallel / alternate-art versions (including SP).
 - sp: true for SP cards. The one sure sign is a small box reading "SP" printed just before the card number at the bottom (e.g. "SP OP14-033 SR", "SP OP13-113 R", "SP ST32-002 SR"). The SP design is different in every set (e.g. huge foil name lettering in one set, a bright star-patterned full art in another, black-and-white manga sketch art with red accents in another), so judge mainly by that box; a fancy full-art design alone is not enough. SP cards keep the card number AND rarity letters of their original, older set, so a printed "SR" or "R" does not mean it is a regular print.
+- don: true for One Piece DON!! cards: cards with no card number that say "DON!!" or "ドン!!カード" and "自分のターン中 +1000" (often stylized art, sometimes a phrase such as "ドンドットット♪"). For these, code is "" and name is the main phrase or title printed on the card (or the character shown, if there is no phrase).
 - qty: count the copies in the pile by the visible card edges or corner cost circles.
 - x, y: pixel coordinates of the center of the top (fully visible) card, in this ${w}x$h image.
 - w, h: pixel width and height of that top card.
@@ -139,6 +149,7 @@ ${jsonEncode(_schema)}
         name: (m['name'] as String? ?? '').trim(),
         parallel: (m['parallel'] as bool? ?? false) || (m['sp'] as bool? ?? false),
         sp: m['sp'] as bool? ?? false,
+        don: m['don'] as bool? ?? false,
         qty: ((m['qty'] as num?)?.toInt() ?? 1).clamp(1, 99),
         x: (x / w).clamp(0.0, 1.0),
         y: (y / h).clamp(0.0, 1.0),
@@ -397,7 +408,8 @@ Use "catalog_index": -1 if the card is not in the catalog.
     final top = (p.y * fh - ch / 2).clamp(0.0, fh - ch);
     var crop = img.copyCrop(full,
         x: left.round(), y: top.round(), width: cw.round(), height: ch.round());
-    if (crop.height > 1000) crop = img.copyResize(crop, height: 1000);
+    // 640 px tall is plenty to compare artwork and keeps image tokens low.
+    if (crop.height > 640) crop = img.copyResize(crop, height: 640);
     return img.encodeJpg(crop, quality: 90);
   }
 
@@ -471,11 +483,13 @@ Use "catalog_index": -1 if the card is not in the catalog.
     return greyFlat || paleFlat;
   }
 
-  /// Store pictures can be ~500 KB; 400 px wide is plenty to compare art.
+  /// Store pictures can be ~500 KB; shrink them before sending.
   static Uint8List? _shrink(Uint8List bytes) {
     final im = img.decodeImage(bytes);
     if (im == null) return null;
-    final out = im.width > 400 ? img.copyResize(im, width: 400) : im;
+    // ~240 px wide is enough to tell artwork apart, at a fraction of the
+    // image tokens of a full-size store picture.
+    final out = im.width > 240 ? img.copyResize(im, width: 240) : im;
     return img.encodeJpg(out, quality: 85);
   }
 
@@ -547,6 +561,8 @@ Use "catalog_index": -1 if the card is not in the catalog.
       final msg = (body['error'] as Map?)?['message'] ?? res.body;
       throw Exception('Claude API error ${res.statusCode}: $msg');
     }
+    usage.add(body['model'] as String? ?? model, requiredKey,
+        (body['usage'] as Map?)?.cast<String, dynamic>());
     return _extractJson(body['content'] as List, requiredKey);
   }
 

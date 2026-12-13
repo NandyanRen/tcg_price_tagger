@@ -4,18 +4,20 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import '../debug_log.dart';
 import '../models.dart';
 
 /// TCGplayer market prices via tcgcsv.com, a free daily mirror of
 /// TCGplayer's catalog and prices (the same numbers Collectr uses).
 ///
-/// The whole Riftbound catalog is downloaded once and cached on disk
-/// for 12 hours, so searches after the first one are instant.
+/// The whole Riftbound catalog is downloaded once and saved on disk; it is
+/// re-downloaded only when tcgcsv has newer data (it updates once a day).
 class TcgCsvService {
   TcgCsvService({http.Client? client}) : _client = client ?? http.Client();
 
   static const _base = 'https://tcgcsv.com/tcgplayer';
-  static const _cacheTtl = Duration(hours: 12);
+  static const _cacheTtl = Duration(hours: 24);
+  static const _cacheVersion = 2;
 
   final http.Client _client;
   List<PriceResult>? _catalog;
@@ -24,20 +26,27 @@ class TcgCsvService {
 
   Future<List<PriceResult>> search(String query, String categoryName) async {
     final catalog = await _loadCatalog(categoryName);
-    final tokens = query
-        .toLowerCase()
+    // Curly and straight apostrophes/quotes are treated the same (Kai'Sa).
+    String norm(String s) =>
+        s.toLowerCase().replaceAll(RegExp(r"[\u2018\u2019\u02bc`´]"), "'");
+    final tokens = norm(query)
         .split(RegExp(r'\s+'))
         .where((t) => t.isNotEmpty)
         .toList();
     if (tokens.isEmpty) return [];
     final hits = catalog.where((r) {
-      final hay = '${r.name} ${r.code} ${r.rarity} ${r.variant}'.toLowerCase();
+      final hay = norm('${r.name} ${r.code} ${r.rarity} ${r.variant}');
       return tokens.every(hay.contains);
     }).toList()
       ..sort((a, b) {
         final byName = a.name.compareTo(b.name);
         return byName != 0 ? byName : a.variant.compareTo(b.variant);
       });
+    DebugLog.text(
+        'tcgplayer_search.txt',
+        '"$query" in "$categoryName" (${catalog.length} listings): '
+            '${hits.length} hits\n'
+            '${hits.take(5).map((h) => '${h.code} | ${h.name} | ${h.variant} | \$${h.sourcePrice}').join('\n')}');
     return hits.take(60).toList();
   }
 
@@ -55,21 +64,40 @@ class TcgCsvService {
     if (_catalog != null && fresh) return _catalog!;
 
     final file = await _cacheFile();
+    List<PriceResult>? cached;
+    DateTime? cachedAt;
     if (await file.exists()) {
       try {
         final j = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-        final at = DateTime.parse(j['at'] as String);
-        if (j['category'] == categoryName &&
-            DateTime.now().difference(at) < _cacheTtl) {
-          _catalog = (j['cards'] as List)
+        // Older saved copies have no card pictures: download again.
+        if (j['category'] == categoryName && j['v'] == _cacheVersion) {
+          cachedAt = DateTime.parse(j['at'] as String);
+          cached = (j['cards'] as List)
               .map((e) => PriceResult.fromJson(e as Map<String, dynamic>))
               .toList();
-          _catalogAt = at;
-          _catalogCategory = categoryName;
-          return _catalog!;
         }
       } catch (_) {
-        // Corrupt cache: fall through and re-download.
+        // Corrupt cache: re-download.
+      }
+    }
+
+    // tcgcsv updates once a day. Use the saved copy for 24 hours; after
+    // that, re-download only if last-updated.txt says there is newer data.
+    if (cached != null && cachedAt != null) {
+      var usable = DateTime.now().difference(cachedAt) < _cacheTtl;
+      if (!usable) {
+        final updated = await _lastUpdated();
+        usable = updated != null && !updated.isAfter(cachedAt);
+        if (usable) {
+          cachedAt = DateTime.now(); // checked: still current
+          await _writeCache(file, categoryName, cached, cachedAt);
+        }
+      }
+      if (usable) {
+        _catalog = cached;
+        _catalogAt = cachedAt;
+        _catalogCategory = categoryName;
+        return cached;
       }
     }
 
@@ -77,17 +105,36 @@ class TcgCsvService {
     _catalog = cards;
     _catalogAt = DateTime.now();
     _catalogCategory = categoryName;
+    await _writeCache(file, categoryName, cards, _catalogAt!);
+    return cards;
+  }
+
+  Future<void> _writeCache(File file, String category, List<PriceResult> cards,
+      DateTime at) async {
     await file.writeAsString(jsonEncode({
-      'at': _catalogAt!.toIso8601String(),
-      'category': categoryName,
+      'at': at.toUtc().toIso8601String(),
+      'category': category,
+      'v': _cacheVersion,
       'cards': cards.map((c) => c.toJson()).toList(),
     }));
-    return cards;
+  }
+
+  /// When tcgcsv last refreshed its data (null if it can't be read).
+  Future<DateTime?> _lastUpdated() async {
+    try {
+      final res = await _get('https://tcgcsv.com/last-updated.txt');
+      if (res.statusCode != 200) return null;
+      return DateTime.tryParse(res.body.trim());
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<List<PriceResult>> _download(String categoryName) async {
     final categories = await _getResults('$_base/categories');
     final want = categoryName.toLowerCase();
+    DebugLog.text('tcgplayer_categories.txt',
+        categories.map((c) => '${c['categoryId']}\t${c['name']}').join('\n'));
     final cat = categories.cast<Map<String, dynamic>>().firstWhere(
           (c) =>
               '${c['name']} ${c['displayName']}'.toLowerCase().contains(want),
@@ -97,20 +144,22 @@ class TcgCsvService {
     final catId = cat['categoryId'];
 
     final groups = await _getResults('$_base/$catId/groups');
-    final perGroup = await Future.wait(groups.cast<Map<String, dynamic>>().map(
-          (g) => _groupCards(catId, g),
-        ));
-    return perGroup.expand((x) => x).toList();
+    // One set at a time (tcgcsv asks for a pause between requests).
+    final out = <PriceResult>[];
+    for (final g in groups.cast<Map<String, dynamic>>()) {
+      out.addAll(await _groupCards(catId, g));
+    }
+    return out;
   }
 
   Future<List<PriceResult>> _groupCards(
       Object catId, Map<String, dynamic> group) async {
     final gid = group['groupId'];
     final abbr = (group['abbreviation'] as String?)?.trim() ?? '';
-    final results = await Future.wait([
-      _getResults('$_base/$catId/$gid/products'),
-      _getResults('$_base/$catId/$gid/prices'),
-    ]);
+    final results = [
+      await _getResults('$_base/$catId/$gid/products'),
+      await _getResults('$_base/$catId/$gid/prices'),
+    ];
     final products = {
       for (final p in results[0].cast<Map<String, dynamic>>())
         p['productId']: p,
@@ -135,13 +184,27 @@ class TcgCsvService {
         sourcePrice: value.toDouble(),
         currency: 'USD',
         sourceUrl: (p['url'] as String?) ?? '',
+        imageUrl: (p['imageUrl'] as String?) ?? '',
       ));
     }
     return out;
   }
 
+  /// tcgcsv blocks requests without an app-specific User-Agent (HTTP 401)
+  /// and asks for ~100 ms between requests.
+  static const _userAgent = 'TCGPriceTagger/0.2 (personal desktop app)';
+  DateTime _lastRequest = DateTime.fromMillisecondsSinceEpoch(0);
+
+  Future<http.Response> _get(String url) async {
+    final wait = const Duration(milliseconds: 120) -
+        DateTime.now().difference(_lastRequest);
+    if (wait > Duration.zero) await Future<void>.delayed(wait);
+    _lastRequest = DateTime.now();
+    return _client.get(Uri.parse(url), headers: {'User-Agent': _userAgent});
+  }
+
   Future<List<dynamic>> _getResults(String url) async {
-    final res = await _client.get(Uri.parse(url));
+    final res = await _get(url);
     if (res.statusCode != 200) {
       throw Exception('tcgcsv.com returned HTTP ${res.statusCode} for $url');
     }

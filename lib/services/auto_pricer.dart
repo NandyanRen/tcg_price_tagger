@@ -77,10 +77,19 @@ class AutoPricer {
       if (q.isEmpty) return null;
       final hits = await tcgcsv.search(q, riftboundCategory);
       if (hits.isEmpty) return null;
+      // The same name can be in several sets: prefer the one whose number
+      // matches what's printed ("OGN-137/298" -> "137/298"), then foil or
+      // not as the card looks.
+      final number =
+          RegExp(r'(\d{1,3}(?:/\d{1,3})?)\s*$').firstMatch(pile.code)?.group(1);
+      final sameNumber = number == null
+          ? <PriceResult>[]
+          : hits.where((h) => h.code.endsWith(' $number')).toList();
+      final pool = sameNumber.isNotEmpty ? sameNumber : hits;
       final wantFoil = pile.parallel;
-      return hits.firstWhere(
+      return pool.firstWhere(
         (h) => h.variant.toLowerCase().contains('foil') == wantFoil,
-        orElse: () => hits.first,
+        orElse: () => pool.first,
       );
     }
 
@@ -200,6 +209,37 @@ PriceResult pickPrint(List<PriceResult> candidates,
 
 bool isSpPrint(PriceResult r) => r.rarity.toUpperCase() == 'SP';
 
+/// DON!! cards have no card number; Yuyu-tei names them "ドン!!カード(…)".
+bool isDonListing(PriceResult r) =>
+    r.code.isEmpty && (r.name.contains('ドン!!') || r.name.contains('ドン！！'));
+
+/// Candidates for a DON!! pile: DON listings ranked by the text printed on
+/// the card (the part in brackets on Yuyu-tei), your set hint's own DON
+/// first. The picture check picks the right one.
+List<PriceResult> donCandidatesFor(
+  DetectedPile pile,
+  List<PriceResult> allCards, {
+  List<String> hintSets = const [],
+  List<String> hintKeywords = const [],
+  int limit = 8,
+}) {
+  bool inHint(PriceResult c) => hintSets.any(
+      (h) => c.sourceUrl.toLowerCase().endsWith('/s/${h.toLowerCase()}'));
+  final kws = hintKeywords.map(_normLoose).where((k) => k.isNotEmpty).toList();
+  final seen = <String>{};
+  final scored = <(PriceResult, double)>[];
+  for (final c in allCards.where(isDonListing)) {
+    if (!seen.add('${c.name}|${c.sourcePrice}')) continue;
+    final inner = RegExp(r'[(（](.*)[)）]').firstMatch(c.name)?.group(1) ?? c.name;
+    var score = pile.name.isEmpty ? 0.0 : nameScore(inner, pile.name);
+    if (inHint(c)) score += 0.5;
+    if (kws.isNotEmpty && kws.any(_normLoose(c.name).contains)) score += 0.8;
+    scored.add((c, score));
+  }
+  scored.sort((a, b) => b.$2.compareTo(a.$2));
+  return scored.take(limit).map((e) => e.$1).toList();
+}
+
 bool isParallelPrint(PriceResult r) =>
     r.rarity.toUpperCase().startsWith('P-') || r.name.contains('パラレル');
 
@@ -248,7 +288,7 @@ String _normName(String s) {
       (r) => (r >= 0xFF01 && r <= 0xFF5E) ? r - 0xFEE0 : r));
   return t
       .toLowerCase()
-      .replaceAll(RegExp(r'[\s・･&＆\-‐ー.,!！?？()（）\[\]「」]'), '');
+      .replaceAll(RegExp(r'[\s・･&＆\-‐ー.,!！?？()（）\[\]「」♪〜~]'), '');
 }
 
 /// Lower-case, half-width, no spaces: "ＥＸ Vol.5" -> "exvol.5".
@@ -256,3 +296,81 @@ String _normLoose(String s) => String.fromCharCodes(s.runes.map(
         (r) => (r >= 0xFF01 && r <= 0xFF5E) ? r - 0xFEE0 : r))
     .toLowerCase()
     .replaceAll(RegExp(r'\s+'), '');
+
+// ---------- Riftbound (TCGplayer) ----------
+
+/// Alternate-art prints on TCGplayer: "Fury Rune (A)", "(Alternate Art)",
+/// rarity Showcase / Overnumbered, or a lettered number like "007a/298".
+bool isAltArtListing(PriceResult r) =>
+    RegExp(r'\((A|Alt(ernate)? Art)\)', caseSensitive: false).hasMatch(r.name) ||
+    const {'showcase', 'overnumbered'}.contains(r.rarity.toLowerCase()) ||
+    RegExp(r'\d+[a-z]/').hasMatch(r.code);
+
+/// Set code at the start of a Riftbound code: "OGN-137/298" or
+/// "OGN 137/298" -> "OGN".
+String riftboundSetOf(String code) =>
+    RegExp(r'^([A-Za-z][A-Za-z/]{1,6})[-\s]')
+        .firstMatch(code.trim())
+        ?.group(1)
+        ?.toUpperCase() ??
+    '';
+
+/// Collector number: "OGN-137/298" -> "137", "OGN 007a/298" -> "007a".
+String? riftboundNumberOf(String code) =>
+    RegExp(r'(\d{1,3}[a-z]?)(?:/\d+)?\s*$', caseSensitive: false)
+        .firstMatch(code.trim())
+        ?.group(1)
+        ?.toLowerCase();
+
+/// Sets read from the codes in the photo, most common first.
+List<String> riftboundSetsInPhoto(List<DetectedPile> piles) {
+  final counts = <String, int>{};
+  for (final p in piles) {
+    final s = riftboundSetOf(p.code);
+    if (s.isNotEmpty) counts[s] = (counts[s] ?? 0) + 1;
+  }
+  return counts.keys.toList()..sort((a, b) => counts[b]!.compareTo(counts[a]!));
+}
+
+/// TCGplayer listings for a pile, best first, with scores. Prefers the
+/// printed number, the sets in your hint and in the photo, alt art when the
+/// card looks like alt art, and foil vs normal by how it looks.
+List<(PriceResult, double)> rankRiftbound(
+  DetectedPile pile,
+  List<PriceResult> hits, {
+  List<String> photoSets = const [],
+  List<String> hintTokens = const [],
+}) {
+  final number = riftboundNumberOf(pile.code);
+  int? digits(String? n) =>
+      n == null ? null : int.tryParse(n.replaceAll(RegExp(r'[a-z]'), ''));
+  String baseName(String n) =>
+      n.replaceAll(RegExp(r'\s*\((A|Alt(ernate)? Art)\)', caseSensitive: false), '');
+  final hint = hintTokens.map((t) => t.toUpperCase()).toSet();
+  final scored = <(PriceResult, double)>[];
+  for (final h in hits) {
+    var score = 0.0;
+    if (pile.name.isNotEmpty && nameScore(baseName(h.name), pile.name) >= 0.95) {
+      score += 1.0;
+    }
+    final set = riftboundSetOf(h.code);
+    if (hint.contains(set)) score += 0.8;
+    if (photoSets.isNotEmpty && set == photoSets.first) score += 0.6;
+    if (photoSets.skip(1).contains(set)) score += 0.3;
+    final hn = riftboundNumberOf(h.code);
+    if (number != null && hn != null) {
+      if (hn == number) {
+        score += 1.2;
+      } else if (digits(hn) == digits(number)) {
+        score += 0.8; // same number, alt-art letter not read
+      }
+    }
+    if (isAltArtListing(h) == pile.parallel) score += 0.7;
+    final foil = h.variant.toLowerCase().contains('foil');
+    if (foil == pile.parallel) score += 0.2;
+    scored.add((h, score));
+  }
+  scored.sort((a, b) => b.$2.compareTo(a.$2));
+  return scored;
+}
+

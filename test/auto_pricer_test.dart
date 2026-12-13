@@ -170,4 +170,78 @@ void main() {
       expect(candidatesFor(pile, all).first.sourcePrice, 50);
     });
   });
+
+  test('DON!! pile matches by the printed phrase', () {
+    PriceResult don(String name, double yen) => PriceResult(
+          game: Game.onePiece,
+          code: '',
+          name: name,
+          rarity: '-',
+          sourcePrice: yen,
+          currency: 'JPY',
+          sourceUrl: 'https://yuyu-tei.jp/sell/opc/s/don',
+        );
+    final all = [
+      don('ドン!!カード(ルフィ)', 300),
+      don('ドン!!カード(ドンドットットドンドットット)', 2480),
+      _r('EB05-061', 'ナミ', 'SEC', 1480),
+    ];
+    const pile = DetectedPile(
+        code: '', name: 'ドンドットット♪', parallel: false, don: true, qty: 1, x: 0, y: 0);
+    final c = donCandidatesFor(pile, all);
+    expect(c.first.sourcePrice, 2480);
+    expect(c.length, 2); // only DON listings
+  });
+
+  group('Riftbound ranking', () {
+    PriceResult tp(String code, String name, String rarity, String variant,
+            double usd) =>
+        PriceResult(
+          game: Game.riftbound,
+          code: code,
+          name: name,
+          rarity: rarity,
+          variant: variant,
+          sourcePrice: usd,
+          currency: 'USD',
+          sourceUrl: '',
+          imageUrl: 'https://img/$code.jpg',
+        );
+    final hits = [
+      tp('RAD R01', 'Fury Rune', 'Common', 'Foil', 1.24),
+      tp('VEN R01', 'Fury Rune', 'Common', 'Foil', 6.29),
+      tp('OGN 007/298', 'Fury Rune', 'Common', 'Normal', 0.10),
+      tp('OGN 007a/298', 'Fury Rune (A)', 'Showcase', 'Foil', 9.50),
+    ];
+
+    test('alt-art rune from the photo\'s set ranks first', () {
+      const pile = DetectedPile(
+          code: '', name: 'Fury Rune', parallel: true, qty: 1, x: 0, y: 0);
+      final r = rankRiftbound(pile, hits, photoSets: ['OGN']);
+      expect(r.first.$1.code, 'OGN 007a/298');
+    });
+
+    test('regular rune ranks first when it does not look alt art', () {
+      const pile = DetectedPile(
+          code: 'OGN-007/298', name: 'Fury Rune', parallel: false, qty: 1, x: 0, y: 0);
+      final r = rankRiftbound(pile, hits, photoSets: ['OGN']);
+      expect(r.first.$1.code, 'OGN 007/298');
+    });
+
+    test('set hint wins over other sets', () {
+      const pile = DetectedPile(
+          code: '', name: 'Fury Rune', parallel: true, qty: 1, x: 0, y: 0);
+      final r = rankRiftbound(pile, hits.take(2).toList(), hintTokens: ['ven']);
+      expect(r.first.$1.code, 'VEN R01');
+    });
+
+    test('helpers', () {
+      expect(riftboundSetOf('OGN-137/298'), 'OGN');
+      expect(riftboundSetOf('OGN 007a/298'), 'OGN');
+      expect(riftboundNumberOf('OGN-137/298'), '137');
+      expect(riftboundNumberOf('OGN 007a/298'), '007a');
+      expect(isAltArtListing(hits[3]), isTrue);
+      expect(isAltArtListing(hits[2]), isFalse);
+    });
+  });
 }

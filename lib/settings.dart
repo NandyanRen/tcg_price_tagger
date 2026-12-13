@@ -33,10 +33,29 @@ class AppSettings {
 
   /// Claude API key for photo recognition (console.anthropic.com).
   String anthropicApiKey;
+  /// Model that reads the photo (needs to be strong).
   String visionModel;
+
+  /// Model for the simpler steps: picking from the card list and the
+  /// picture check (comparing crops with store pictures).
+  String matchModel;
+
+  /// Bumped when defaults change, to migrate saved settings.
+  int settingsVersion;
 
   /// Last set hint used for auto-detect (e.g. "EB05").
   String setHint;
+
+  /// Text and color of tags marked as sold.
+  String soldLabel;
+  int soldColor;
+
+  /// Unit for new tags, the text after the price for each unit, and
+  /// whether to show it on tags.
+  PriceUnit defaultUnit;
+  String perPcLabel;
+  String perSetLabel;
+  bool showUnitOnTag;
 
   AppSettings({
     this.yuyuteiMultiplier = 0.35,
@@ -52,8 +71,16 @@ class AppSettings {
     this.riftboundCategory = 'Riftbound',
     this.lastGame = Game.onePiece,
     this.anthropicApiKey = '',
-    this.visionModel = 'claude-opus-5-5',
+    this.visionModel = 'claude-sonnet-5-5',
+    this.matchModel = 'claude-haiku-5-5',
+    this.settingsVersion = 2,
     this.setHint = '',
+    this.soldLabel = 'SOLD',
+    this.soldColor = 0xE6424242,
+    this.defaultUnit = PriceUnit.pc,
+    this.perPcLabel = '/pc',
+    this.perSetLabel = '/set',
+    this.showUnitOnTag = true,
   });
 
   Map<String, dynamic> toJson() => {
@@ -71,7 +98,15 @@ class AppSettings {
         'lastGame': lastGame.name,
         'anthropicApiKey': anthropicApiKey,
         'visionModel': visionModel,
+        'matchModel': matchModel,
+        'settingsVersion': settingsVersion,
         'setHint': setHint,
+        'soldLabel': soldLabel,
+        'soldColor': soldColor,
+        'defaultUnit': defaultUnit.name,
+        'perPcLabel': perPcLabel,
+        'perSetLabel': perSetLabel,
+        'showUnitOnTag': showUnitOnTag,
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
@@ -88,13 +123,38 @@ class AppSettings {
       showQtyOnTag: j['showQtyOnTag'] as bool? ?? d.showQtyOnTag,
       exportTotal: j['exportTotal'] as bool? ?? d.exportTotal,
       currencySymbol: j['currencySymbol'] as String? ?? d.currencySymbol,
-      riftboundCategory:
-          j['riftboundCategory'] as String? ?? d.riftboundCategory,
+      // Only a Riftbound category makes sense here; an edited value like
+      // "One Piece" made every Riftbound lookup search the wrong catalog.
+      riftboundCategory: ((j['riftboundCategory'] as String?) ?? '')
+              .toLowerCase()
+              .contains('riftbound')
+          ? j['riftboundCategory'] as String
+          : d.riftboundCategory,
       lastGame: Game.values.asNameMap()[j['lastGame']] ?? d.lastGame,
       anthropicApiKey: j['anthropicApiKey'] as String? ?? d.anthropicApiKey,
-      visionModel: j['visionModel'] as String? ?? d.visionModel,
+      visionModel: _migrateVision(j),
+      matchModel: j['matchModel'] as String? ?? d.matchModel,
+      settingsVersion: 2,
       setHint: j['setHint'] as String? ?? d.setHint,
+      soldLabel: j['soldLabel'] as String? ?? d.soldLabel,
+      soldColor: (j['soldColor'] as num?)?.toInt() ?? d.soldColor,
+      defaultUnit:
+          PriceUnit.values.asNameMap()[j['defaultUnit']] ?? d.defaultUnit,
+      perPcLabel: j['perPcLabel'] as String? ?? d.perPcLabel,
+      perSetLabel: j['perSetLabel'] as String? ?? d.perSetLabel,
+      showUnitOnTag: j['showUnitOnTag'] as bool? ?? d.showUnitOnTag,
     );
+  }
+
+  /// Version 1 defaulted to Opus for every step. Version 2 uses Sonnet to
+  /// read the photo and Haiku for the rest; a saved Opus left at the old
+  /// default moves to Sonnet, a model you chose yourself is kept.
+  static String _migrateVision(Map<String, dynamic> j) {
+    final saved = j['visionModel'] as String?;
+    final version = (j['settingsVersion'] as num?)?.toInt() ?? 1;
+    if (saved == null) return 'claude-sonnet-5-5';
+    if (version < 2 && saved == 'claude-opus-5-5') return 'claude-sonnet-5-5';
+    return saved;
   }
 
   static const _key = 'app_settings_v1';

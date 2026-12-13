@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../models.dart';
 import '../settings.dart';
 
 class SettingsPanel extends StatefulWidget {
@@ -166,6 +167,80 @@ class _SettingsPanelState extends State<SettingsPanel> {
                   ),
                 ),
             ]),
+            const SizedBox(height: 4),
+            Row(children: [
+              const Text('New tags are'),
+              const SizedBox(width: 12),
+              SegmentedButton<PriceUnit>(
+                segments: const [
+                  ButtonSegment(value: PriceUnit.pc, label: Text('Per pc')),
+                  ButtonSegment(value: PriceUnit.set, label: Text('Per set')),
+                ],
+                selected: {s.defaultUnit},
+                onSelectionChanged: (v) {
+                  setState(() => s.defaultUnit = v.first);
+                  widget.onChanged();
+                },
+              ),
+            ]),
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(
+                child: TextFormField(
+                  initialValue: s.perPcLabel,
+                  decoration: const InputDecoration(
+                    labelText: 'Per pc text',
+                    hintText: '/pc',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (t) {
+                    s.perPcLabel = t;
+                    widget.onChanged();
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextFormField(
+                  initialValue: s.perSetLabel,
+                  decoration: const InputDecoration(
+                    labelText: 'Per set text',
+                    hintText: '/set',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (t) {
+                    s.perSetLabel = t;
+                    widget.onChanged();
+                  },
+                ),
+              ),
+            ]),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('Show /pc or /set on tags'),
+              value: s.showUnitOnTag,
+              onChanged: (v) {
+                setState(() => s.showUnitOnTag = v);
+                widget.onChanged();
+              },
+            ),
+            const SizedBox(height: 4),
+            TextFormField(
+              initialValue: s.soldLabel,
+              decoration: const InputDecoration(
+                labelText: 'Sold tag text',
+                helperText: 'Shown on cards you mark as sold (gray tag)',
+                isDense: true,
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (t) {
+                s.soldLabel = t;
+                widget.onChanged();
+              },
+            ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
@@ -205,7 +280,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
             TextFormField(
               initialValue: s.visionModel,
               decoration: const InputDecoration(
-                labelText: 'Vision model',
+                labelText: 'Model for reading the photo',
+                helperText: 'Strongest step. Default: claude-sonnet-5-5',
                 isDense: true,
                 border: OutlineInputBorder(),
               ),
@@ -217,18 +293,20 @@ class _SettingsPanelState extends State<SettingsPanel> {
             ),
             const SizedBox(height: 8),
             TextFormField(
-              initialValue: s.riftboundCategory,
+              initialValue: s.matchModel,
               decoration: const InputDecoration(
-                labelText: 'Riftbound category name on TCGplayer',
+                labelText: 'Model for matching & picture check',
+                helperText: 'Simpler steps. Default: claude-haiku-5-5',
                 isDense: true,
                 border: OutlineInputBorder(),
               ),
               onChanged: (t) {
                 if (t.trim().isEmpty) return;
-                s.riftboundCategory = t.trim();
+                s.matchModel = t.trim();
                 widget.onChanged();
               },
             ),
+            const SizedBox(height: 8),
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(

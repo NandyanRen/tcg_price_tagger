@@ -2,6 +2,9 @@ import 'dart:ui' show Offset;
 
 enum Game { onePiece, digimon, riftbound }
 
+/// How a tag's price is meant: for each card, or for the whole pile.
+enum PriceUnit { pc, set }
+
 extension GameX on Game {
   String get label => switch (this) {
         Game.onePiece => 'One Piece',
@@ -22,8 +25,8 @@ extension GameX on Game {
       };
 
   String get searchHint => switch (this) {
-        Game.onePiece => 'Card code (EB05-061) or set (EB05)',
-        Game.digimon => 'Card code (BT23-075) or set (BT23)',
+        Game.onePiece => 'Code (EB05-061, P-055), set (EB05), name (ルフィ 8パック), or DON',
+        Game.digimon => 'Code (BT23-075), set (BT23), or name',
         Game.riftbound => 'Card name or number (e.g. Noxus Hopeful)',
       };
 }
@@ -102,6 +105,13 @@ class PriceTag {
   /// Set on tags placed by auto-detect until you open and save them.
   bool needsReview;
 
+  /// You already sold this card: the tag shows the sold label instead of
+  /// the price, and it's left out of the total.
+  bool sold;
+
+  /// Per piece (price × qty) or per set (one price for all [qty] cards).
+  PriceUnit unit;
+
   /// What auto-detect read for this pile, and the top card's size
   /// (normalized). Used to learn from your corrections.
   String readName;
@@ -118,6 +128,8 @@ class PriceTag {
     this.rarity = '',
     this.source,
     this.needsReview = false,
+    this.sold = false,
+    this.unit = PriceUnit.pc,
     this.readName = '',
     this.readCode = '',
     this.readW = 0,
